@@ -28,8 +28,10 @@ jobs:
           mod=${full_tag##*/}
           echo "mod=$mod" >> $GITHUB_OUTPUT
           git fetch origin 'refs/heads/*:refs/remotes/origin/*' || true
-          branches=$(git branch -r --contains $GITHUB_SHA 2>/dev/null || true)
-          branch=$(echo "$branches" | sed 's#^[[:space:]]*##' | sed 's#^origin/##' | head -n1 || true)
+          branches=$(git branch -r --contains $GITHUB_SHA 2>/dev/null | grep -v 'HEAD ->' | sed 's#^[[:space:]]*##; s#^origin/##' || true)
+          # prefer a version branch (e.g. 26.4.x) over main so the release title shows the MC line
+          branch=$(echo "$branches" | grep -E '^[0-9]+\.[0-9]+' | head -n1 || true)
+          if [ -z "$branch" ]; then branch=$(echo "$branches" | head -n1 || true); fi
           if [ -z "$branch" ]; then branch="unknown"; fi
           echo "branch=$branch" >> $GITHUB_OUTPUT
 
@@ -45,7 +47,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle', '**/gradle-wrapper.properties') }}
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle', '**/gradle.properties', '**/gradle-wrapper.properties') }}
 
       - name: Build (assemble jars)
         shell: bash
@@ -57,12 +59,13 @@ jobs:
           until [ $attempt -gt $retries ]
           do
             echo "Attempt $attempt/$retries"
+            # run inside `if`/`||` so the shell's -e flag does not abort before we can retry
+            rc=0
             if [ $attempt -eq 1 ]; then
-              bash ./gradlew --no-daemon assemble
+              bash ./gradlew --no-daemon assemble || rc=$?
             else
-              bash ./gradlew --no-daemon assemble --refresh-dependencies
+              bash ./gradlew --no-daemon assemble --refresh-dependencies || rc=$?
             fi
-            rc=$?
             if [ $rc -eq 0 ]; then
               echo "Build succeeded on attempt $attempt"
               break
@@ -81,10 +84,10 @@ jobs:
         run: |
           mkdir -p release_artifacts
           find . -path '*/build/libs/*.jar' \
+            ! -path './build-logic/*' \
             ! -name '*-sources.jar' \
             ! -name '*-javadoc.jar' \
-            ! -name '*-common-*.jar' \
-            ! -name 'buildSrc.jar' -print0 | xargs -0 -I{} cp {} release_artifacts/ || true
+            ! -name '*-common-*.jar' -print0 | xargs -0 -I{} cp {} release_artifacts/ || true
           ls -la release_artifacts
           # product JSON array of filenames for matrix usage
           files_json=$(cd release_artifacts && python3 -c "import json,glob; print(json.dumps(sorted(glob.glob('*.jar'))))")
@@ -121,11 +124,11 @@ jobs:
       - name: Locate downloaded jar
         id: locate
         run: |
-          echo "Listing `./downloaded-jars`:"
+          echo "Listing ./downloaded-jars:"
           ls -laR ./downloaded-jars || true
           p=$(find ./downloaded-jars -type f -name "${{ matrix.artifact }}" -print -quit || true)
           if [ -z "$p" ]; then
-            echo "ERROR: could not find `./downloaded-jars/${{ matrix.artifact }}`" >&2
+            echo "ERROR: could not find ./downloaded-jars/${{ matrix.artifact }}" >&2
             exit 1
           fi
           echo "Found: $p"
@@ -142,18 +145,13 @@ jobs:
 
       - name: Record attestation link
         shell: bash
+        env:
+          ATTESTATION_URL: ${{ steps.attest.outputs['attestation-url'] }}
         run: |
           mkdir -p attestations
 
-          # try common output names (including hyphenated key)
-          url="${{ steps.attest.outputs['attestation-url'] }}"
-          if [ -z "$url" ]; then url="${{ steps.attest.outputs.attestation_url }}"; fi
-          if [ -z "$url" ]; then url="${{ steps.attest.outputs.attestation_ref }}"; fi
-          if [ -z "$url" ]; then url="${{ steps.attest.outputs.attestation_uri }}"; fi
-          if [ -z "$url" ]; then url="${{ steps.attest.outputs.uri }}"; fi
-
-          # write only "artifact URL" (URL may be empty)
-          echo "${{ matrix.artifact }} $url" > attestations/${{ matrix.artifact }}.attestation.txt
+          # write "artifact URL"
+          echo "${{ matrix.artifact }} $ATTESTATION_URL" > attestations/${{ matrix.artifact }}.attestation.txt
 
           echo "Wrote attestations/${{ matrix.artifact }}.attestation.txt"
 
@@ -169,6 +167,8 @@ jobs:
     name: Create GitHub release and upload jars + attestation links
     needs: [build-and-release, attest]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -188,40 +188,28 @@ jobs:
       - name: Download attestations (all)
         uses: actions/download-artifact@v4
         with:
+          pattern: attestations-*
           path: ./attestations
 
       - name: Build release body with attestations
-        id: body
         run: |
           echo "Release v${{ needs.build-and-release.outputs.mod }} from branch ${{ needs.build-and-release.outputs.branch }}" > release_body.txt
           echo "" >> release_body.txt
+          printf '%s\n' "Attestations:" >> release_body.txt
 
-          if [ -d attestations ]; then
-            printf '%s\n' "Attestations:" >> release_body.txt
-            find attestations -type f -name '*.attestation.txt' -print0 | while IFS= read -r -d '' f; do
-              base=$(basename "$f" .attestation.txt)
-              url=$(cut -d' ' -f2- < "$f")
-              if [ -n "$url" ]; then
-                printf '%s\n' "- [$base]($url)" >> release_body.txt
-              else
-                printf '%s\n' "- $base" >> release_body.txt
-              fi
-            done
-          else
-            printf '%s\n' "No attestations found." > release_body.txt
-          fi
-
-          RELEASE_BODY=$(cat release_body.txt)
-          echo "body<<EOF" >> $GITHUB_OUTPUT
-          echo "$RELEASE_BODY" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          # attestation records are downloaded into attestations/attestations-<jar>/<jar>.attestation.txt
+          find attestations -type f -name '*.attestation.txt' -print0 | sort -z | while IFS= read -r -d '' f; do
+            base=$(basename "$f" .attestation.txt)
+            url=$(cut -d' ' -f2- < "$f")
+            printf '%s\n' "- [$base]($url)" >> release_body.txt
+          done
 
       - name: Create GitHub release and upload jars
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
           name: SlashFly @ v${{ needs.build-and-release.outputs.mod }} (MC ${{ needs.build-and-release.outputs.branch }})
-          body: ${{ steps.body.outputs.body }}
+          body_path: release_body.txt
           files: release_artifacts_flat/*.jar
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
