@@ -17,6 +17,8 @@ A Minecraft mod that adds a simple `/fly` command set to singleplayer and multip
 ```
 
 ## Release Notes
+### 1.3.3
+- Minor command permissions refactor
 ### 1.3.2
 - Ensure consistent flight behavior between game mode changes
 ### 1.3.1
