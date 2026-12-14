@@ -7,6 +7,8 @@ import net.minecraft.server.permissions.Permission;
 import net.minecraft.server.permissions.PermissionLevel;
 import org.hedgetech.slashfly.platform.Services;
 
+import java.util.function.Predicate;
+
 public abstract class AbstractLuckPermsPermissionHelper implements IPermissionHelper {
 
     @Override
@@ -27,6 +29,13 @@ public abstract class AbstractLuckPermsPermissionHelper implements IPermissionHe
         }
 
         return player.permissions().hasPermission(new Permission.HasCommandLevel(vanillaPermissionLevel));
+    }
+
+    @Override
+    public Predicate<CommandSourceStack> requirement(String node, PermissionLevel vanillaPermissionLevel) {
+        // Vanilla only accepts permission-level checks in requires(); LuckPerms nodes are enforced
+        // by hasPermission() when the command executes.
+        return IPermissionHelper.vanillaRequirement(vanillaPermissionLevel);
     }
 
     private boolean checkLuckPerms(ServerPlayer player, String permission, PermissionLevel vanillaPermissionLevel) {
